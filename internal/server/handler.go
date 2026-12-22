@@ -1107,11 +1107,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// T2 effort 口径（Gap②）：真名自带 -max 的模型不能让后缀触发 extra_high；
-	// 客户端要 Max 档（maxOn=true）时保留后缀，AgentV3Effort 会升到 extra_high。
-	if !maxOn {
-		if l := strings.ToLower(strings.TrimSpace(effShown)); strings.HasSuffix(l, maxSuffix) {
-			effShown = strings.TrimSpace(effShown[:len(effShown)-len(maxSuffix)])
+	// 客户端要 Max 档（maxOn=true）时保留/补上后缀，AgentV3Effort 会升到 extra_high。
+	// max_context:true 的裸名写法也要补 __max（入口注释约定三种写法等价）。
+	if maxOn {
+		if l := strings.ToLower(strings.TrimSpace(effShown)); !strings.HasSuffix(l, maxSuffix) && !strings.HasSuffix(l, "__max") {
+			effShown += "__max"
 		}
+	} else if l := strings.ToLower(strings.TrimSpace(effShown)); strings.HasSuffix(l, maxSuffix) {
+		effShown = strings.TrimSpace(effShown[:len(effShown)-len(maxSuffix)])
 	}
 
 	configName, err := h.mapModel(bareModel, realm)
@@ -2050,6 +2053,9 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// T2 非流式：agent-v3 事件解码器聚合（同一个字节上限 StreamMaxAggregateBytes）。
 		dec := upstream.NewAgentV3Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes), t2req.AllowedNames)
 		resp, stat, err = upstream.AggregateDecoderStat(dec)
+		if isT2 && t2req != nil && t2req.SessionID != "" && stat != nil && stat.SessionID == "" {
+			stat.SessionID = t2req.SessionID
+		}
 		_ = dec.Close()
 	} else {
 		// 非流式也走续写器：`Aggregate` 的 finish_reason 初值就是 "stop"，且它没有
