@@ -79,6 +79,18 @@ type Config struct {
 	StateFile          string `json:"state_file"` // "./data/state.json"
 	// DefaultModel trae 扩展：wb 无此键（它按 /v1/models 列表路由）。请求缺 model 时用它。
 	DefaultModel string `json:"default_model"` // "glm-5.2"
+	// ForceTransport 临时测试开关（M1）："t2" = 强制所有对话走内置 agent-v3 传输
+	// （POST /api/agent/v3/create_agent_task）；""/"t1" = 默认 T1（llm_utils_chat）。
+	// M2 由 t2_fallback_enabled + 熔断自动路由取代。热生效。
+	ForceTransport string `json:"force_transport"`
+	// T2FallbackEnabled 内置 agent-v3（T2）兜底总开关（M2）。缺省 true（同 pool_circuit_enabled
+	// 的发布门槛：键缺席=开，升级即启用；显式 false 才关，热生效秒退旧行为——T1 熔断仍对外
+	// 503）。关闭后 handler 完全按旧路径走 T1，不读 T2 名单。
+	T2FallbackEnabled *bool `json:"t2_fallback_enabled,omitempty"`
+	// T2FallbackModels 允许自动切 T2 的模型名单（上游 config_name，忽略大小写；
+	// 也接受带 cn:/intl: 前缀的写法）。空 = 用缺省名单 DefaultT2FallbackModels。
+	// 只放真在 agent-v3 通道可用的模型：名单外的模型保持旧行为（T1 熔断就 503）。
+	T2FallbackModels []string `json:"t2_fallback_models,omitempty"`
 
 	Cooldown struct {
 		// PlanCredit trae 扩展：1005 权益不足的硬冷却时长（wb 固定成"到次日 04:00"，没有键）。
@@ -279,6 +291,18 @@ type Config struct {
 		// 显式 true 才启用；热项，走 SetAsyncStateSave 两态设置（不进 ApplyLimits）。
 		// 关键状态（人工权重/删号/禁用/暂停/清冷却）在开启后仍同步落盘。
 		AsyncStateSave bool `json:"async_state_save"`
+		// ── 池级 4011 短熔断（2026-12-22）──────────────────────────────
+		// 4011 端点级群体限流（llm_utils_chat 被拒、agent-v3 仍通）爆发时，
+		// 60s 窗内 >= PoolCircuitThreshold 个不同账号撞 4011 → 该模型入口直接
+		// 503 + Retry-After（让 Magpie 毫秒级切 agent-v3 备腿），保住幸存号不被
+		// 连续 MaxRotate=3 打穿进 2h 冷却。到期被动单飞探测，阶梯 10m→20m→40m→60m。
+		// 缺省 true（键缺席=开，旧配置文件升级即启用；显式 false 才关）。热生效。
+		PoolCircuitEnabled *bool `json:"pool_circuit_enabled,omitempty"`
+		// PoolCircuitThreshold 触发 OPEN 的不同账号数。<=0 取缺省 4
+		// （单请求 MaxRotate=3 最多撞 3 个号，4 可避免单次异常误触发）。
+		PoolCircuitThreshold int `json:"pool_circuit_threshold,omitempty"`
+		// PoolCircuitWindow 4011 观察窗（如 "60s"）。空/<=0 取缺省 60s。
+		PoolCircuitWindow string `json:"pool_circuit_window,omitempty"`
 	} `json:"pool"`
 
 	// Egress 出口回退有向图（方案 E，2026-12-07）。
@@ -369,16 +393,17 @@ type Config struct {
 	PromptText string `json:"-"`
 
 	// 解析后
-	PlanCreditDur       time.Duration `json:"-"`
-	SoftRateDur         time.Duration `json:"-"`
-	SoftRateMaxDur      time.Duration `json:"-"`
-	BreakerCooldownDur  time.Duration `json:"-"`
-	QueueWaitDur        time.Duration `json:"-"` // pool.queue_wait 解析结果
-	BreakerCooldownMaxD time.Duration `json:"-"`
-	DegradeCooldownDur  time.Duration `json:"-"`
-	DegradeCooldownMaxD time.Duration `json:"-"`
-	SessionTTL          time.Duration `json:"-"`
-	SessionGCInterval   time.Duration `json:"-"`
+	PlanCreditDur        time.Duration `json:"-"`
+	SoftRateDur          time.Duration `json:"-"`
+	SoftRateMaxDur       time.Duration `json:"-"`
+	BreakerCooldownDur   time.Duration `json:"-"`
+	QueueWaitDur         time.Duration `json:"-"` // pool.queue_wait 解析结果
+	PoolCircuitWindowDur time.Duration `json:"-"` // pool.pool_circuit_window 解析结果
+	BreakerCooldownMaxD  time.Duration `json:"-"`
+	DegradeCooldownDur   time.Duration `json:"-"`
+	DegradeCooldownMaxD  time.Duration `json:"-"`
+	SessionTTL           time.Duration `json:"-"`
+	SessionGCInterval    time.Duration `json:"-"`
 	// SessionIdleTTL 会话空闲多久后允许松绑换号（0 = 永粘到 TTL 到期）。
 	SessionIdleTTL    time.Duration `json:"-"`
 	BalanceRefreshInt time.Duration `json:"-"` // 0 = 不启动（enabled=false）
@@ -446,8 +471,20 @@ func Default() *Config {
 	// 记录调用来源（IP/UA）缺省开：与同族的 workbuddy2api-panel 一致（那边也是显式 true）。
 	// 「显式 false 才关闭」靠这里赋值实现——JSON 里键缺席时字段保留本值，写 false 则覆盖。
 	c.Logging.RequestClientInfo = true
+	// T2 兜底（M2）缺省开，名单缺省放 agent-v3 已验证可用的模型。
+	// 与 pool_circuit_enabled 同一套「键缺席=开」写法：Default() 先赋 true，JSON 显式 false 才关。
+	enabled := true
+	c.T2FallbackEnabled = &enabled
+	c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
 	return c
 }
+
+// DefaultT2FallbackModels 内置 agent-v3 自动兜底的缺省模型名单。
+//
+// 只列在 create_agent_task 通道实测可用、且底座模型一致的条目（M1 冒烟：非流式/流式/
+// tool_calls/-max 全 200）。名单外的模型不会自动切 T2——宁可 503 也不把请求发到上游
+// 可能不支持的通道上。
+var DefaultT2FallbackModels = []string{"deepseek-v4.1-flash-1214"}
 
 // Load 从 path 读配置，再用 TW2A_* env 覆盖。path 为空或不存在时用默认 + env。
 func Load(path string) (*Config, error) {
@@ -728,6 +765,14 @@ func (c *Config) normalize() error {
 	if c.Pool.AccountRPM < 0 {
 		return fmt.Errorf("pool.account_rpm must be >= 0 (0 = disabled)")
 	}
+	// 精确积分回传（2026-12-19）：等待上限 0 = 用默认（400 / 2500），负数同样不是「不限」，
+	// 必须报错而不是静默当默认。billing.* 启动期读取，改完需重启。
+	if c.Billing.CreditsWaitStreamMS < 0 {
+		return fmt.Errorf("billing.credits_wait_stream_ms must be >= 0 (0 = default 400)")
+	}
+	if c.Billing.CreditsWaitBodyMS < 0 {
+		return fmt.Errorf("billing.credits_wait_body_ms must be >= 0 (0 = default 2500)")
+	}
 	if strings.TrimSpace(c.Pool.QueueWait) != "" {
 		d, err := time.ParseDuration(c.Pool.QueueWait)
 		if err != nil {
@@ -737,6 +782,42 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("pool.queue_wait must be >= 0")
 		}
 		c.QueueWaitDur = d
+	}
+	if w := strings.TrimSpace(c.Pool.PoolCircuitWindow); w != "" {
+		d, err := time.ParseDuration(w)
+		if err != nil {
+			return fmt.Errorf("pool.pool_circuit_window: %w", err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("pool.pool_circuit_window must be > 0")
+		}
+		c.PoolCircuitWindowDur = d
+	}
+	// 显式 JSON null 会把非 nil 指针置回 nil：兜底回缺省 true，与「显式 false 才关」语义一致。
+	if c.T2FallbackEnabled == nil {
+		v := true
+		c.T2FallbackEnabled = &v
+	}
+	// T2 兜底名单（M2）：去空白、转小写、去重；清空 = 用缺省名单（不是「一个都不许」）。
+	// 「一个都不许」用 t2_fallback_enabled=false 表达，两个开关的语义不混。
+	if len(c.T2FallbackModels) > 0 {
+		seen := make(map[string]bool, len(c.T2FallbackModels))
+		clean := make([]string, 0, len(c.T2FallbackModels))
+		for _, m := range c.T2FallbackModels {
+			m = strings.ToLower(strings.TrimSpace(m))
+			if m == "" || seen[m] {
+				continue
+			}
+			seen[m] = true
+			clean = append(clean, m)
+		}
+		if len(clean) == 0 {
+			c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
+		} else {
+			c.T2FallbackModels = clean
+		}
+	} else {
+		c.T2FallbackModels = append([]string(nil), DefaultT2FallbackModels...)
 	}
 	// 签到 pending 窗口（2026-12-07）：空 = 旧行为（本地次日 00:00），逐字节不变。
 	// 非法值 fail-closed：回落缺省并打日志——回退门槛是「配置写错不能把 pending 变成
@@ -875,6 +956,12 @@ func (c *Config) normalize() error {
 	if err := validateEgressProxies(c.Egress.Proxies); err != nil {
 		return err
 	}
+	switch strings.ToLower(strings.TrimSpace(c.ForceTransport)) {
+	case "", "t1", "t2":
+		c.ForceTransport = strings.ToLower(strings.TrimSpace(c.ForceTransport))
+	default:
+		return fmt.Errorf("force_transport: 未知取值 %q（只认 \"\"/t1/t2）", c.ForceTransport)
+	}
 	return c.normalizePrompt()
 }
 
@@ -978,6 +1065,13 @@ func (c *Config) Clone() *Config {
 	cp.Schedule.CheckinHours = append([]int(nil), c.Schedule.CheckinHours...)
 	cp.Schedule.KeepaliveHours = append([]int(nil), c.Schedule.KeepaliveHours...)
 	cp.Egress.Proxies = append([]string(nil), c.Egress.Proxies...)
+	cp.T2FallbackModels = append([]string(nil), c.T2FallbackModels...)
+	// *bool 必须深拷贝：ParseBody 的 json.Unmarshal 对非 nil 指针是原地覆盖，
+	// 共享底层 bool 会把旧配置一起改掉（复审 P1）。
+	if c.T2FallbackEnabled != nil {
+		v := *c.T2FallbackEnabled
+		cp.T2FallbackEnabled = &v
+	}
 	return &cp
 }
 
@@ -1090,6 +1184,11 @@ func RestartFields(bound, next *Config) []string {
 	}
 	if next.Upstream.HostDiscoveryHours != bound.Upstream.HostDiscoveryHours {
 		out = append(out, "upstream.host_discovery_hours")
+	}
+	// billing 段启动期读取（billing.Client 与 credits 开关都在建 handler 时接线），
+	// 改任何 billing.* 字段都要重启才生效。
+	if next.Billing != bound.Billing {
+		out = append(out, "billing")
 	}
 	return out
 }
