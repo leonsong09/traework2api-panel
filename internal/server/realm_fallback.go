@@ -538,11 +538,11 @@ func isRequestLevelError(err error) bool {
 		return false
 	}
 	var ue *upstream.Error
-	if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
+	if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone || ue.Kind == upstream.ErrRequestRefused) {
 		return true
 	}
 	var se *upstream.SOLOStreamError
-	if errors.As(err, &se) && se.Kind() == upstream.ErrNone {
+	if errors.As(err, &se) && (se.Kind() == upstream.ErrNone || se.Kind() == upstream.ErrRequestRefused) {
 		return true
 	}
 	return false

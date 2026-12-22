@@ -38,6 +38,9 @@ const (
 	// ★ 必须单列：它不是「凭证失效」，不能走 ErrSessionDead 那套禁用逻辑——
 	// 把账号禁掉只会让一个还能用的号彻底下线，而真正该做的是提示补私钥。
 	ErrDeviceProofRequired
+	// ErrRequestRefused 上游拒绝的是请求本身（4001 参数非法 / 4026 上下文超长等），
+	// 与账号无关：不冷却、不换盐、不换号。T2 路径原样回 502（对齐 magpie 0.2.85）。
+	ErrRequestRefused
 )
 
 // ErrNoIntlUG 国际版没有**签到**接口（实测两个国际域上 EpCheckin* 全 404）。
@@ -97,6 +100,10 @@ func (k ErrKind) String() string {
 		return "server"
 	case ErrClient:
 		return "client"
+	case ErrDeviceProofRequired:
+		return "device_proof_required"
+	case ErrRequestRefused:
+		return "request_refused"
 	default:
 		return "none"
 	}

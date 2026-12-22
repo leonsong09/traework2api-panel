@@ -117,7 +117,7 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 实测：function 给错通道时上游回 4001 "the param is invalid"，
 	// 旧口径按罚号计数，一次客户端参数错误就把好号推向熔断。
 	case code == 4001 || strings.Contains(lower, "model config is empty"):
-		return ErrNone, true
+		return ErrRequestRefused, true
 	// 4011 = 通道级速率/额度限制（实测 2026-09-28：同一账号 coder 通道被 4011 拒时，
 	// Work 通道照常出正文）。归 ErrSoftRate，但 noteFailure 只做「账号×模型」冷却，
 	// 不罚整个账号：Work 通道与同号其它模型都不受影响。旧口径归 ErrNone（完全不冷却），
@@ -132,7 +132,7 @@ func soloSpecificKind(code int64, msg string) (ErrKind, bool) {
 	// 于是一个客户端发超长 prompt 就给好号上软冷却（60s 起、指数到 2h）；它一重试，
 	// 轮转过的每个号都跟着躺下，几次就能把整池冻住。放在 4008/quota 之前，别被 "exceeded" 抢走。
 	case code == 4026 || strings.Contains(lower, "context length"):
-		return ErrNone, true
+		return ErrRequestRefused, true
 	// 4054 = 模型侧瞬态失败（实测文案「模型请求失败，请稍后重试」）。
 	// 2026-12-06：此前**完全没有判据** —— 文案里既没有 quota/exceeded/rate，也没有
 	// 结构化码命中，于是掉进下面的兜底：HTTP 走 Classify → ErrClient → NoteDegrade 降权；
@@ -187,6 +187,28 @@ func (e *SOLOStreamError) Kind() ErrKind {
 		// 把 BusinessError 映射成 300s 冷却同向。只有明确与账号无关的码才不罚号。
 		return ErrServer
 	}
+}
+
+// IsT2RequestRefusal 判断这条流内错误是否属于「请求本身被上游拒绝」而非账号问题。
+//
+// 对齐社区 magpie 0.2.85 / trae2api-hub：T2 的请求级拒绝不应被当成账号限流去
+// 冷却/换盐/换号，更不能伪装成 429（调用方会误以为要退避）。
+// 4011、配额/套餐（ErrSoftRate/ErrPlanLimit）、登录失效（ErrSessionDead）仍按账号级处理。
+func IsT2RequestRefusal(se *SOLOStreamError) bool {
+	// 只有 T2 用；T1 不调用。判定标准与 soloSpecificKind 保持同一张表：
+	//   - ErrRequestRefused：4001/4026 等明确的请求级拒绝（含 Code==0 的文案命中）；
+	//   - ErrClient：4xx 业务码（401/403/429 已在 soloSpecificKind 单列，走账号级）；
+	//   - 其余（含未枚举业务码 → ErrServer）一律 false：宁可换号/切 T1，也不误吞瞬态故障。
+	if se == nil {
+		return false
+	}
+	switch se.Kind() {
+	case ErrRequestRefused:
+		return true
+	case ErrClient:
+		return se.Code != 401 && se.Code != 403 && se.Code != 429
+	}
+	return false
 }
 
 // ParseSOLOLine 解析一条事件（eventName 为 event 行值，dataLine 为 data 行值）。
@@ -795,6 +817,12 @@ func StreamDecoderWithErrorModel(w http.ResponseWriter, dec EventDecoder, onErr 
 	return streamOptsDec(w, dec, onErr, stat, model)
 }
 
+// StreamDecoderWithErrorModelT2 同 StreamDecoderWithErrorModel，但把请求级拒绝
+// （ErrRequestRefused）在写响应头之前交回调用方，便于 T2 路径回 502 + 上游原话。
+func StreamDecoderWithErrorModelT2(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
+	return streamOptsDecT(w, dec, onErr, stat, model, true)
+}
+
 // streamOpts Stream 的可选参数版本（T1：包一层 SOLO 解码器）。
 func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
 	return streamOptsDec(w, NewSOLODecoder(r), onErr, stat, model)
@@ -802,6 +830,12 @@ func streamOpts(w http.ResponseWriter, r io.Reader, onErr func(*SOLOStreamError)
 
 // streamOptsDec 统一流消费引擎：从 EventDecoder 读 *SOLOEvent 并写成 OpenAI SSE。
 func streamOptsDec(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStreamError), stat *StreamStat, model string) (map[string]any, error) {
+	return streamOptsDecT(w, dec, onErr, stat, model, false)
+}
+
+// streamOptsDecT 同 streamOptsDec；t2=true 时请求级拒绝（ErrRequestRefused）在
+// 首帧前交回调用方，由 T2 路径按上游原话回 502；T1 保持旧行为（200 + SSE error 帧）。
+func streamOptsDecT(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStreamError), stat *StreamStat, model string, t2 bool) (map[string]any, error) {
 	// 写出与保活分属两个 goroutine，所以所有写入（含头）走这一把锁串行化；
 	// net/http 的 ResponseWriter 不是并发安全的。
 	var (
@@ -1105,7 +1139,7 @@ func streamOptsDec(w http.ResponseWriter, dec EventDecoder, onErr func(*SOLOStre
 				// 对它无感（第二段的帧接在同一条 200 上）。写过数据帧才算真开始了。
 				early := !chunkWritten
 				wmu.Unlock()
-				if early && se.Kind() != ErrNone {
+				if early && ((se.Kind() != ErrNone && se.Kind() != ErrRequestRefused) || (t2 && se.Kind() == ErrRequestRefused)) {
 					return lastUsage, se
 				}
 				// 错误帧要给 OpenAI 的**对象**信封：Agent 侧的 SDK（openai-python 等）

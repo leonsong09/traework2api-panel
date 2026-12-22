@@ -1097,14 +1097,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 剥完就再也看不出客户端要的是 Max 档。三种等价写法都认：max_context:true、
 	// 上游内部名后缀 __max、以及 /v1/models 单独列出的公开名 <模型>-max。
 	bareModel = strings.TrimSpace(bareModel)
+	// effShown 必须保留客户端原始模型名：剥 twin 后缀后 bareModel 已变，
+	// 再拿它算 effort 会让 <模型>-max 永远升不到 extra_high（复审 P0）。
+	effShown := bareModel
 	maxOn := peek.MaxContext ||
 		strings.HasSuffix(strings.ToLower(bareModel), "__max")
-	if low := strings.ToLower(bareModel); strings.HasSuffix(low, maxSuffix) {
-		// -max 也是模型真名的一部分（Qwen3.8-Max 在上游表里 ID 就叫 qwen3.8-max）。
-		// 剥完不是已知模型就说明它是真名，别剥——剥了会变成不存在的 qwen3.8，直接 400。
-		stripped := low[:len(low)-len(maxSuffix)]
-		if _, known := h.resolveKnownModel(stripped); known {
-			bareModel, maxOn = stripped, true
+	if b, mo := resolveMaxSuffix(bareModel, h.resolveKnownModel, h.isMaxTwinName); mo || b != bareModel {
+		bareModel, maxOn = b, mo
+	}
+
+	// T2 effort 口径（Gap②）：真名自带 -max 的模型不能让后缀触发 extra_high；
+	// 客户端要 Max 档（maxOn=true）时保留后缀，AgentV3Effort 会升到 extra_high。
+	if !maxOn {
+		if l := strings.ToLower(strings.TrimSpace(effShown)); strings.HasSuffix(l, maxSuffix) {
+			effShown = strings.TrimSpace(effShown[:len(effShown)-len(maxSuffix)])
 		}
 	}
 
@@ -1217,6 +1223,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	tried := map[string]bool{}
 	var lastErr error
+	// lastTransport 记录最后一次失败所在的传输：尾部要据此区分 T2 请求级拒绝（502）
+	// 与 4011/账号级错误（429/503）。
+	var lastTransport string
 	// capacityErr 记「健康号都在忙」造成的失败（新并发闸开启时才可能出现）：
 	// 这种情况一个号都没试过，结尾要回 429 + Retry-After，而不是谎报 503。
 	var capacityErr error
@@ -1384,6 +1393,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			probePending = false
 			switched := false
 			t2Probed := false
+			t2Refused := false // T2 请求级拒绝：立即停，不换盐/不换号/不冷却
 			recordAttempt4011 := func(transport string, e error) {
 				if e == nil || !circuitErrIs4011(e) {
 					return
@@ -1408,17 +1418,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			func() {
 				defer release()
-				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, attemptTransport, probeThis)
+				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, effShown, bl, attemptTransport, probeThis)
 				if !done {
 					// 先记账（HTTP 级 4011 / 探针超时升档）再释放探针占位：Record4011T
 					// 在 HALF_OPEN 下要靠 probeInFlight 判断「探针失败立刻升档」，顺序
 					// 反了会漏判并打开并发抢探针的竞态窗口（复审 P1）。
 					recordAttempt4011(attemptTransport, err)
+					if attemptTransport == TransportT2 {
+						var seRef *upstream.SOLOStreamError
+						if errors.As(err, &seRef) && upstream.IsT2RequestRefusal(seRef) {
+							t2Refused = true
+						}
+					}
 				}
 				if probeThis && probeActive {
 					// 首跳探测尝试收口：FailProbeT 必须在释放之前（它要看到 probeInFlight），
 					// 释放必须在切 T2 / 跨区之前（复审 P1：否则会误清下一轮探针）。
-					if !done && err != nil && isHeaderTimeoutErr(err) {
+					// 请求级拒绝不是探针失败：不能把 HALF_OPEN 打回 OPEN。
+					if !done && err != nil && !t2Refused && isHeaderTimeoutErr(err) {
 						// 必须与占位/释放用同一桶键（probeTransport/probeModel）：
 						// buildOutboundBody 可能改写模型名，用 hopPeek.Model 会打错桶（复审 P2）。
 						h.cfg.PoolCircuit.FailProbeT(probeTransport, probeModel)
@@ -1428,6 +1445,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				if done || err == nil {
 					return
+				}
+				if t2Refused {
+					return // 请求级拒绝：换传输/换号都是同一个答复
 				}
 				// M4 同号切传输（方案 §3.1/§3.3）：首包前撞 4011（单次即切，不等凑 4 号）
 				// 或 HALF_OPEN 探针失败 → 复用当前账号租约立刻改走兜底传输，不换号。
@@ -1478,15 +1498,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					t2Probed = true
 					defer h.cfg.PoolCircuit.ReleaseProbeT(fallbackTransport, hopPeek.Model)
 				}
-				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, bl, attemptTransport, d2.Probe)
+				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, effShown, bl, attemptTransport, d2.Probe)
 				if done {
 					return
 				}
+				if attemptTransport == TransportT2 && err != nil {
+					var seRef *upstream.SOLOStreamError
+					if errors.As(err, &seRef) && upstream.IsT2RequestRefusal(seRef) {
+						t2Refused = true
+					}
+				}
 				recordAttempt4011(attemptTransport, err)
-				if d2.Probe && isHeaderTimeoutErr(err) {
+				if d2.Probe && !t2Refused && isHeaderTimeoutErr(err) {
 					h.cfg.PoolCircuit.FailProbeT(fallbackTransport, hopPeek.Model)
 				}
 			}()
+			if t2Refused {
+				// 请求级拒绝：不换盐、不换号、不冷却，原样回 502（无 Retry-After）。
+				setTraceModel()
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_refused", err.Error())
+				return
+			}
 			if switched {
 				// 本请求剩余轮转直接走兜底传输（不再回试失败的起点）。
 				hopTransport = attemptTransport
@@ -1514,7 +1546,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 调用方参数错（4xx，与账号无关，同 4001/4011 那一类）：如实回上游状态码，
 				// 不再换号——换号只会把每个号都罚一次降权，最后还谎报成「号都不可用」。
 				var ue *upstream.Error
-				if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone) {
+				if errors.As(err, &ue) && (ue.Kind == upstream.ErrClient || ue.Kind == upstream.ErrNone || ue.Kind == upstream.ErrRequestRefused) {
 					// 参数类错误只回原话，出站报文形状要留一行：上游说「param is invalid」
 					// 时，没有形状就只能猜是哪个字段（2026-11-04 astrbot 4001 实测）。
 					t := traceFrom(r)
@@ -1529,6 +1561,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				hopErr = err
 				lastErr = err
+				lastTransport = attemptTransport
 			}
 			if t2Probed {
 				// T2 探针已失败（升档 OPEN 或已释放回 HALF_OPEN）：本跳不能再用
@@ -1556,13 +1589,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	// T2 请求级拒绝（Gap①，对齐 magpie 0.2.85）：上游拒绝的是请求本身（4001/4026 等），
+	// 不是账号。原样回 502 + Trae 原文，不设 Retry-After（设了等于告诉调用方是限流）。
+	if lastErr != nil {
+		var seReq *upstream.SOLOStreamError
+		if errors.As(lastErr, &seReq) && lastTransport == TransportT2 && upstream.IsT2RequestRefusal(seReq) {
+			t := traceFrom(r)
+			tid := ""
+			if t != nil {
+				tid = t.ID
+			}
+			log.Printf("WARN: T2 请求级拒绝 rid=%s model=%s code=%d err=%s", tid, shownModel, seReq.Code, seReq.Msg)
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_refused", seReq.Error())
+			return
+		}
+	}
 	// 上游明确说是「这个模型/通道不行」（4001 参数、4011 通道限流…）时，
 	// 别再报「账号都不可用」——号是好的，是请求本身被上游拒了。照实回上游的原话。
 	// 4011 现在按模型级软冷却处理（见 solosse.go）：全池都撞 4011 时仍回 429 + 上游原话，
 	// 不要退化成「账号都不可用」的 503。
 	if lastErr != nil {
 		var se *upstream.SOLOStreamError
-		if errors.As(lastErr, &se) && (se.Kind() == upstream.ErrNone ||
+		if errors.As(lastErr, &se) && (se.Kind() == upstream.ErrNone || se.Kind() == upstream.ErrRequestRefused ||
 			(se.Kind() == upstream.ErrSoftRate && se.Code == 4011)) {
 			t := traceFrom(r)
 			tid := ""
@@ -1693,7 +1741,7 @@ func (h *Handler) acquireAccount(ctx context.Context, tried map[string]bool, ses
 // 可以换下一个号（错误只用于最终 503 的说明文案）。
 // shown 是回给客户端的模型名（剥掉地域前缀的客户端名字，可能带 -max）；peek.Model
 // 到这一步已是内部 config_name，只能进台账，不能拿去回显。
-func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, bl *blameLedger, transport string, probe bool) (bool, error) {
+func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth.Auth, body []byte, peek chatRequest, sessKey string, tr *reqTrace, shown string, effShown string, bl *blameLedger, transport string, probe bool) (bool, error) {
 	refreshed, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
 	if err != nil {
 		// 本机出口速率闸挡住（刷新请求同样要过出口令牌）：不是账号的问题。
@@ -1747,14 +1795,10 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway,
 				Msg: "agent-v3: outbound body is not a JSON object"}
 		}
-		eff := upstream.AgentV3Effort(shown, payload)
-		if eff != "extra_high" {
-			if m, ok := payload["model"].(string); ok && m != "" {
-				if e2 := upstream.AgentV3Effort(m, payload); e2 == "extra_high" {
-					eff = e2
-				}
-			}
-		}
+		// Gap②：effort 以入口判定的 Max 档为准。maxOn=true 时 effShown 保留 -max/__max；
+		// 真名自带 -max 的模型入口已剥后缀，AgentV3Effort 不会仅凭后缀误升档；
+		// 显式 reasoning_effort 仍在 AgentV3Effort 内优先。
+		eff := upstream.AgentV3Effort(effShown, payload)
 		// ExplicitSession 只收客户端显式会话标识：sessKey 可能是本地内容派生键（d- 前缀），
 		// 直接喂给 agent-v3 会让不同对话撞同一个 conversation_id；派生路径交给
 		// BuildAgentV3Request 按首条用户消息自行推导稳定 UUID。
@@ -1879,6 +1923,11 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
 		streamErr := false
 		stat := &upstream.StreamStat{}
+		if isT2 && t2req != nil && t2req.SessionID != "" {
+			// Gap③ P1：agent-v3 没有 metadata 事件，用请求侧 session_id 兜底账单回查键
+			// （严禁用 conversation_id：账单按 session 聚合，用它查恒为空）。
+			stat.SessionID = t2req.SessionID
+		}
 		// 精确积分结算：终态 done 写收尾帧前同步查一次账单（有界 400ms）。
 		// 结果暂存，供 noteUsage 后的缓存回填复用，避免再打一次账单。
 		var settledTC billing.TurnCredit
@@ -1903,7 +1952,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			// T2：agent-v3 SSE → 统一 EventDecoder → 同一套 OpenAI SSE / 记账引擎。
 			// 不包 ContinueReader：agent-v3 是 128k 输出，没有 SOLO 32000 硬截断。
 			dec := upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
-			usg, serr = upstream.StreamDecoderWithErrorModel(w, dec, onErr, stat, shown)
+			usg, serr = upstream.StreamDecoderWithErrorModelT2(w, dec, onErr, stat, shown)
 			_ = dec.Close() // 关闭 rc
 		} else {
 			// 截断自动续写（见 upstream/continue.go）：SOLO 32000 硬截断（done 仍报 stop）
@@ -2157,8 +2206,8 @@ func (h *Handler) noteFailureT(uid, model, transport string, kind upstream.ErrKi
 	switch kind {
 	case upstream.ErrNone:
 		// no-op
-	case upstream.ErrClient:
-		// 调用方 4xx（参数/未识别的业务码，11101 这类）与账号无关：罚号只会把好号推向
+	case upstream.ErrClient, upstream.ErrRequestRefused:
+		// 调用方 4xx / 请求级拒绝（4001/4026，11101 这类）与账号无关：罚号只会把好号推向
 		// 降权→熔断，而真正该做的是把上游状态码如实回给调用方（见 chatCompletions 的
 		// fail-fast 分支）。
 		// no-op
@@ -2332,6 +2381,15 @@ func (h *Handler) settleTurnCredit(ctx context.Context, acct *auth.Auth, body []
 	if !h.cfg.CreditsEnabled || h.cfg.Billing == nil || usage == nil || acct == nil ||
 		h.cfg.Upstream == nil || stat == nil {
 		return billing.TurnCredit{}, false
+	}
+	// Gap③ P0：上游帧已经给出显式 credit（decoder 镜像到 usage）时不再回查，
+	// 避免用另一套口径覆盖已正确的值（重复计费/写成 0）。
+	// 只认数值："credit": null / 字符串占位不算显式值。
+	if v, has := usage["credit"]; has && v != nil {
+		switch v.(type) {
+		case float64, float32, int, int64, json.Number:
+			return billing.TurnCredit{}, false
+		}
 	}
 	// M4: 自动续写若跨了多个上游 session，账单按会话累计，单查最后一段会把整轮
 	// 积分错归（甚至漏掉前段）；出现多个不同 session 时整轮省略精确值。

@@ -15,23 +15,23 @@ func TestSOLOStreamErrorKind(t *testing.T) {
 		msg  string
 		want ErrKind
 	}{
-		{1005, "", ErrPlanLimit},                 // 权益不足 → 12h 硬冷却
-		{0, "you have no plan", ErrPlanLimit},    // 文案兜底
-		{4001, "", ErrNone},                      // 参数非法 → 不罚号
-		{4003, "model config is empty", ErrNone}, // 模型问题 → 不罚号
+		{1005, "", ErrPlanLimit},                           // 权益不足 → 12h 硬冷却
+		{0, "you have no plan", ErrPlanLimit},              // 文案兜底
+		{4001, "", ErrRequestRefused},                      // 参数非法 → 不罚号（T2 原样回 502）
+		{4003, "model config is empty", ErrRequestRefused}, // 模型问题 → 不罚号
 		{4008, "", ErrSoftRate},
 		{4011, "your requests have exceeded the rate limit", ErrSoftRate}, // 通道级限流：按账号×模型冷却，不罚号（同一账号另一条通道还能用）
 		// 上下文超长是调用方的问题：实测原文见 Kind() 里的注释。它带 "exceeded"，
 		// 必须排在 quota/exceeded 那条之前，否则会给好号上软冷却。
-		{4026, "We're sorry, your context length has exceeded the maximum limit.", ErrNone},
-		{4026, "", ErrNone},
+		{4026, "We're sorry, your context length has exceeded the maximum limit.", ErrRequestRefused},
+		{4026, "", ErrRequestRefused},
 		// 4054 = 模型请求失败，请稍后重试（实测文案）。此前无判据：HTTP 级落到 ErrClient
 		// → 降权，流内落到「认不出的业务码」→ ErrServer，两条路都罚过头。它是瞬态。
 		{4054, "", ErrSoftRate},
 		{4054, "模型请求失败，请稍后重试", ErrSoftRate},
 		{0, "模型请求失败，请稍后重试", ErrSoftRate},
 		// 反例：不能因为加了 4054 就把 4026（上下文超长）或 4008 误判。
-		{4026, "模型请求失败", ErrNone},
+		{4026, "模型请求失败", ErrRequestRefused},
 		{4008, "", ErrSoftRate},
 		{4000, "quota exceeded", ErrSoftRate},
 		{0, "rate limited", ErrSoftRate},
@@ -461,5 +461,38 @@ func TestPrepareBodyToolCallWithoutNameDropped(t *testing.T) {
 	assistant := msgs[1].(map[string]any)
 	if _, has := assistant["tool_calls"]; has {
 		t.Error("tool_call without name should be dropped")
+	}
+}
+
+// IsT2RequestRefusal 对齐 magpie 0.2.85：T2 请求级拒绝不冷却账号、不换盐、不换号，
+// 由 T2 路径原样回 502；4011/配额/登录态/HTTP 5xx 仍按账号级处理。
+func TestIsT2RequestRefusal(t *testing.T) {
+	cases := []struct {
+		code int64
+		msg  string
+		want bool
+	}{
+		{4001, "the param is invalid", true},
+		{4001, "", true},
+		{4003, "model config is empty", true},
+		{4026, "context length exceeded", true},
+		{11101, "bad param", false}, // 未知业务码：不误吞，交回换号/切 T1
+		{4011, "rate limit", false}, // 通道限流：账号级
+		{4008, "quota", false},      // 配额：账号级
+		{1005, "plan", false},       // 套餐：账号级
+		{1001, "sign in", false},    // 登录态：账号级
+		{401, "", false},            // HTTP 401
+		{429, "", false},            // HTTP 429
+		{503, "", false},            // HTTP 5xx
+		{404, "", false},            // 模型/端点不存在，不算 T2 业务拒绝
+		{0, "", false},              // 无业务码
+	}
+	for _, c := range cases {
+		if got := IsT2RequestRefusal(&SOLOStreamError{Code: c.code, Msg: c.msg}); got != c.want {
+			t.Errorf("code=%d msg=%q → %v, want %v", c.code, c.msg, got, c.want)
+		}
+	}
+	if IsT2RequestRefusal(nil) {
+		t.Error("nil should be false")
 	}
 }
