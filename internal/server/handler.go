@@ -133,6 +133,8 @@ type Config struct {
 	// 的上限。0 时回落到 creditWaitStreamDefault / creditWaitBodyDefault。
 	CreditWaitStream time.Duration
 	CreditWaitBody   time.Duration
+	// Fingerprint 请求指纹清洗（system/工具描述里的客户端名 → 中性描述）。
+	Fingerprint FingerprintConfig
 	// ToolResult 长工具结果折叠 + read_tool_result 内部回读（借鉴 Trae-mouth）。
 	// Enabled=false 时整条链路零侵入：不折叠、不注入、不包 writer。
 	ToolResult toolResultConfig
@@ -1223,6 +1225,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 不在上一轮出站结果上叠加（槽位/通道/function 都是地区相关的）。
 	// 显式拷贝一份：即使某个改写函数复用了底层数组，也不会污染重建源。
 	origBody := append([]byte(nil), body...)
+	// 指纹清洗（借鉴 Trae-mouth）：只改 system/developer 消息与工具描述，
+	// 用户消息/历史/工具结果不动。关掉时零开销。
+	if h.cfg.Fingerprint.Enabled {
+		if nb, changed := applyFingerprint(origBody, h.cfg.Fingerprint); changed > 0 {
+			origBody = nb
+			log.Printf("[fingerprint] 改写 %d 处客户端标识", changed)
+		}
+	}
 	body, maxApplied := h.buildOutboundBody(origBody, outboundSpec{realm: realm, configName: configName, maxOn: maxOn}, sessKey)
 	// Max 上下文：两种开法等价——模型名后缀 __max（客户端原生写法，mapModel 会把后缀
 	// 剥掉，所以判定必须在剥之前用 bareModel）或请求体 max_context:true。

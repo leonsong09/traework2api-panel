@@ -69,6 +69,12 @@ type Config struct {
 		// CreditsWaitBodyMS 非流式响应前等待账单落账的上限（毫秒，缺省 2500）。
 		CreditsWaitBodyMS int `json:"credits_wait_body_ms"`
 	} `json:"billing"`
+	// Fingerprint 请求指纹清洗（借鉴 Trae-mouth）：只改 system/developer 消息与
+	// 工具描述里的客户端名，用户消息与工具结果不动。缺省关闭。
+	Fingerprint struct {
+		Enabled bool             `json:"enabled"`
+		Rules   []map[string]any `json:"rules"`
+	} `json:"fingerprint"`
 	// ToolResult 长工具结果折叠 + read_tool_result 内部回读（借鉴 Trae-mouth）。
 	//
 	// 零值 = 关闭（完全零侵入）。打开后：单条 role:"tool" 文本超过阈值即存进网关

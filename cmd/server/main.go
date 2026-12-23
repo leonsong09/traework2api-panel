@@ -333,6 +333,24 @@ func main() {
 		cfg.TransportPriority, cfg.T2Models, cfg.T2ExcludeModels,
 		cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders)
 
+	// fingerprint 规则：配置文件用 map 便于面板热改，这里转成强类型。
+	fpRules := make([]server.FingerprintRule, 0, len(cfg.Fingerprint.Rules))
+	for _, r := range cfg.Fingerprint.Rules {
+		var rule server.FingerprintRule
+		if v, ok := r["source"].(string); ok {
+			rule.Source = v
+		}
+		if v, ok := r["target"].(string); ok {
+			rule.Target = v
+		}
+		if v, ok := r["disabled"].(bool); ok {
+			rule.Disabled = v
+		}
+		fpRules = append(fpRules, rule)
+	}
+	if cfg.Fingerprint.Enabled {
+		log.Printf("[fingerprint] 已启用：%d 条自定义规则（内置 16 条始终生效）", len(fpRules))
+	}
 	h := server.NewHandler(server.Config{
 		Pool:                     p,
 		PoolCircuit:              poolCircuit,
@@ -364,6 +382,10 @@ func main() {
 		T2ExcludeModels:          cfg.T2ExcludeModels,
 		T2NormalizeDeviceHeaders: cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders,
 		QuotaTotal:               cfg.KeyQuotaTotalDaily,
+		Fingerprint: server.FingerprintConfig{
+			Enabled: cfg.Fingerprint.Enabled,
+			Rules:   fpRules,
+		},
 		ToolResult: server.ToolResultConfig{
 			Enabled:               cfg.ToolResult.Enabled,
 			CompactThresholdBytes: cfg.ToolResult.CompactThresholdBytes,
