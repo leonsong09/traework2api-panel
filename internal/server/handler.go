@@ -1430,8 +1430,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 本跳是否可走 T2：首跳用入口结论；跨区按**目标模型**重算白名单（复审 P1：
 		// 不能拿首跳 configName 的结论去决定 tgt.model 的传输）。
 		hopT2Capable := t2Capable
+		hopV5Capable := v5Capable
 		if hi > 0 {
 			hopT2Capable = forceT2 || t2CapableFor(t2rt, tgt.model, hasImages)
+			hopV5Capable = v5BodyCapable(hopBody, tgt.model, hasImages, t2rt.V5Models)
 		}
 		// M2 传输状态：首跳用入口路由结果；跨区回退的目标模型是另一个桶，
 		// 必须按目标模型再过一次熔断闸——否则 T1/T2 双 OPEN 时会被跨区路径击穿（复审 P1）。
@@ -1443,7 +1445,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				hopCD = h.cfg.PoolCircuit.BeginT(TransportT2, tgt.model)
 			} else {
 				probeOK := len(hopBody) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
-				hopCD = h.cfg.PoolCircuit.RoutePriority(priority, tgt.model, hopT2Capable, probeOK)
+				hopCD = h.cfg.PoolCircuit.RoutePriorityV5(priority, tgt.model, hopT2Capable, hopV5Capable, probeOK)
 			}
 			if !hopCD.Allow {
 				log.Printf("[fallback] 跳过 %s:%s（目标传输熔断中 state=%s）", tgt.realm, tgt.model, hopCD.State)
@@ -1552,7 +1554,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 在 HALF_OPEN 下要靠 probeInFlight 判断「探针失败立刻升档」，顺序
 					// 反了会漏判并打开并发抢探针的竞态窗口（复审 P1）。
 					recordAttempt4011(attemptTransport, err)
-					if attemptTransport == TransportT2 {
+					if attemptTransport == TransportT2 || attemptTransport == TransportV5 {
 						var seRef *upstream.SOLOStreamError
 						if errors.As(err, &seRef) && upstream.IsT2RequestRefusal(seRef) {
 							t2Refused = true
@@ -1643,7 +1645,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 闭包内不能 continue：回读轮由外层 done 分支统一处理。
 					return
 				}
-				if attemptTransport == TransportT2 && err != nil {
+				if (attemptTransport == TransportT2 || attemptTransport == TransportV5) && err != nil {
 					var seRef *upstream.SOLOStreamError
 					if errors.As(err, &seRef) && upstream.IsT2RequestRefusal(seRef) {
 						t2Refused = true
@@ -1752,7 +1754,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 不是账号。原样回 502 + Trae 原文，不设 Retry-After（设了等于告诉调用方是限流）。
 	if lastErr != nil {
 		var seReq *upstream.SOLOStreamError
-		if errors.As(lastErr, &seReq) && lastTransport == TransportT2 && upstream.IsT2RequestRefusal(seReq) {
+		if errors.As(lastErr, &seReq) && (lastTransport == TransportT2 || lastTransport == TransportV5) && upstream.IsT2RequestRefusal(seReq) {
 			t := traceFrom(r)
 			tid := ""
 			if t != nil {
@@ -2165,7 +2167,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// T2 流在 turn_completion 前中断但已有正文：streamOptsDec 已补 finish_reason=length
 		// 终态并写出了数据帧（响应已提交）→ 只能就地收尾，绝不能换号（换号会往同一条
 		// 已提交的 200 流里再拼一套帧）。usage 按失败记。
-		if errors.Is(serr, upstream.ErrAgentV3Truncated) {
+		if errors.Is(serr, upstream.ErrAgentV3Truncated) || errors.Is(serr, upstream.ErrAgentV5Truncated) {
 			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, usg, tr)
 			if sessKey != "" && h.cfg.Session != nil {
 				h.cfg.Session.Unbind(sessKey)
@@ -2268,7 +2270,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			h.handleStreamErrorT(acct.UID, peek.Model, transport, se, bl)
 			return false, err
 		}
-		if errors.Is(err, upstream.ErrEmptyStream) || errors.Is(err, upstream.ErrAgentV3Truncated) {
+		if errors.Is(err, upstream.ErrEmptyStream) || errors.Is(err, upstream.ErrAgentV3Truncated) || errors.Is(err, upstream.ErrAgentV5Truncated) {
 			// 同上：空转/未收尾可换号重试，但不算账号故障（不 NoteError）。
 			_ = h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, false, nil, tr)
 			return false, err

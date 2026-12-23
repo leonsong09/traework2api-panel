@@ -329,8 +329,8 @@ func main() {
 	}
 
 	t2FallbackEnabled := cfg.T2FallbackEnabled == nil || *cfg.T2FallbackEnabled
-	log.Printf("[transport] priority=%s t2_models=%v t2_exclude=%v normalize_device_headers=%v",
-		cfg.TransportPriority, cfg.T2Models, cfg.T2ExcludeModels,
+	log.Printf("[transport] priority=%s t2_models=%v t2_exclude=%v v5_models=%v normalize_device_headers=%v",
+		cfg.TransportPriority, cfg.T2Models, cfg.T2ExcludeModels, cfg.V5Models,
 		cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders)
 
 	// fingerprint 规则：配置文件用 map 便于面板热改，这里转成强类型。

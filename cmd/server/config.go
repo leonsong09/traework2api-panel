@@ -884,6 +884,7 @@ func (c *Config) normalize() error {
 		c.T2Models = []string{"*"}
 	}
 	c.T2ExcludeModels = normalizeT2ModelList(c.T2ExcludeModels)
+	c.V5Models = normalizeT2ModelList(c.V5Models)
 	// 设备头归一化缺省 true（显式 false 才关）。
 	if c.T2NormalizeDeviceHeaders == nil {
 		v := true
