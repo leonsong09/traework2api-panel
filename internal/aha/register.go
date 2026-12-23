@@ -282,10 +282,11 @@ func BuildRegisterPayload(p DeviceProfile, now time.Time) (url.Values, map[strin
 	q.Set("pc_serial", pcSerial)
 	q.Set("tt_data", "a")
 
+	// 不手写 Accept-Encoding：Go 只有在该头**未设置**时才自动协商并透明解压响应；
+	// 手写会让 gzip 响应直接进 json.Unmarshal（复审 P0）。
 	h := map[string]string{
-		"Content-Type":    "application/octet-stream;tt-data=a",
-		"User-Agent":      "",
-		"Accept-Encoding": "gzip, deflate",
+		"Content-Type": "application/octet-stream;tt-data=a",
+		"User-Agent":   "",
 	}
 	return q, h, enc, nil
 }
@@ -294,6 +295,11 @@ var deviceIDPattern = regexp.MustCompile(`^\d{10,16}$`)
 
 // Register 向 AHA 注册设备，返回合法 device_id。
 func Register(ctx context.Context, hc *http.Client, p DeviceProfile) (string, error) {
+	return registerAt(ctx, hc, p, RegisterURL)
+}
+
+// registerAt 与 Register 相同，但可指定端点（单测用）。
+func registerAt(ctx context.Context, hc *http.Client, p DeviceProfile, endpoint string) (string, error) {
 	q, headers, body, err := BuildRegisterPayload(p, time.Now())
 	if err != nil {
 		return "", err
@@ -301,7 +307,7 @@ func Register(ctx context.Context, hc *http.Client, p DeviceProfile) (string, er
 	if hc == nil {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, RegisterURL+"?"+q.Encode(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?"+q.Encode(), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -321,15 +327,15 @@ func Register(ctx context.Context, hc *http.Client, p DeviceProfile) (string, er
 		return "", fmt.Errorf("aha: http %d: %s", resp.StatusCode, truncate(string(raw), 200))
 	}
 	var out struct {
-		DeviceIDStr string `json:"device_id_str"`
-		DeviceID    any    `json:"device_id"`
+		DeviceIDStr string      `json:"device_id_str"`
+		DeviceID    json.Number `json:"device_id"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return "", fmt.Errorf("aha: bad json: %s", truncate(string(raw), 200))
 	}
 	id := strings.TrimSpace(out.DeviceIDStr)
 	if id == "" {
-		id = strings.TrimSpace(fmt.Sprint(out.DeviceID))
+		id = strings.TrimSpace(out.DeviceID.String())
 	}
 	if !deviceIDPattern.MatchString(id) {
 		return "", fmt.Errorf("aha: upstream rejected device register: %s", truncate(string(raw), 300))

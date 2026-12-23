@@ -1,6 +1,8 @@
 package aha
 
 import (
+	"compress/gzip"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -153,5 +155,38 @@ func TestRegisterRejectsBadID(t *testing.T) {
 	}
 	if deviceIDPattern.MatchString("12345") {
 		t.Fatal("pattern must reject too short")
+	}
+}
+
+func TestRegisterAcceptsNumericDeviceID(t *testing.T) {
+	// device_id 是 JSON 数字且超过 2^53：必须走 json.Number，不能经过 float64。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"device_id":9007199254740993}`))
+	}))
+	defer srv.Close()
+	id, err := registerAt(context.Background(), srv.Client(), DeviceProfile{MachineID: "m"}, srv.URL)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if id != "9007199254740993" {
+		t.Fatalf("device id = %q (精度丢失?)", id)
+	}
+}
+
+func TestRegisterHandlesGzipResponse(t *testing.T) {
+	// 不手写 Accept-Encoding 时 Go 自动协商 gzip 并透明解压；这里强制服务端回 gzip 验证。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write([]byte(`{"device_id_str":"7351901234567890"}`))
+		_ = gz.Close()
+	}))
+	defer srv.Close()
+	id, err := registerAt(context.Background(), srv.Client(), DeviceProfile{MachineID: "m"}, srv.URL)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if id != "7351901234567890" {
+		t.Fatalf("device id = %q", id)
 	}
 }
