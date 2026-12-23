@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"sort"
 	"strings"
 )
 
@@ -81,18 +83,26 @@ func effectiveFingerprintRules(custom []FingerprintRule) [][2]string {
 		}
 		out = append(out, [2]string{p[0], target})
 	}
-	added := 0
+	seen := map[string]bool{}
 	for _, r := range custom {
 		s := strings.TrimSpace(r.Source)
-		if s == "" || r.Disabled || builtin[s] {
+		if s == "" || seen[s] || builtin[s] {
 			continue
 		}
-		if added >= fingerprintMaxRules {
+		seen[s] = true
+		got, ok := by[s] // 只有过长被剔除的才不在 by 里
+		if !ok || got.Disabled {
+			continue
+		}
+		if len(out) >= len(fingerprintBuiltin)+fingerprintMaxRules {
 			break
 		}
-		added++
-		out = append(out, [2]string{s, strings.TrimSpace(r.Target)})
+		out = append(out, [2]string{s, strings.TrimSpace(got.Target)})
 	}
+	// 长串优先：保证自定义的更长名称不会被内置短名先吃掉（稳定排序保原始顺序）。
+	sort.SliceStable(out, func(i, j int) bool {
+		return len([]rune(out[i][0])) > len([]rune(out[j][0]))
+	})
 	return out
 }
 
@@ -125,7 +135,9 @@ func applyFingerprint(body []byte, cfg FingerprintConfig) ([]byte, int) {
 		return body, 0
 	}
 	var obj map[string]any
-	if json.Unmarshal(body, &obj) != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // 保大整数精度：float64 会把 19 位 ID 变成 1e19
+	if dec.Decode(&obj) != nil {
 		return body, 0
 	}
 	changed := 0
