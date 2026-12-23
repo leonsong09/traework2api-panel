@@ -57,7 +57,9 @@ type loginSession struct {
 	Device           string
 	DevicePrivateKey string
 	DeviceCredSource string
-	At               time.Time
+	// Verifier PKCE code_verifier：回调只带 authCodeInfo 的新流程用它换票。
+	Verifier string
+	At       time.Time
 }
 
 type callbackCreds struct {
@@ -72,6 +74,8 @@ type callbackCreds struct {
 	DeviceID         string
 	DevicePrivateKey string
 	DeviceCredSource string
+	// Code PKCE 授权码（新版回调 authCodeInfo.Code / 老版 code 参数）。
+	Code string
 }
 
 // intlHost 回调里的 host 参数是不是国际 OAuth host；是就返回 (domain, apiHost)，
@@ -108,7 +112,7 @@ func loginIdentity(_ string) (machine, device, privateKey, source string, err er
 
 // loginURL 按地区生成登录链接：国际版同参数换域（www.trae.ai）+ 国际版客户端版本号。
 // ponytail: 参数集与国内版逐项一致——实测国际版登录页认这套（client_id 两边相同）。
-func loginURL(machine, device, realm string) (string, error) {
+func loginURL(machine, device, realm, challenge string) (string, error) {
 	trace, err := randHex(8)
 	if err != nil {
 		return "", err
@@ -136,6 +140,11 @@ func loginURL(machine, device, realm string) (string, error) {
 	}
 	q.Set("x_app_version", ver)
 	q.Set("x_app_type", "stable")
+	if challenge != "" {
+		// PKCE：回调只带授权码时，用 verifier 走 ExchangeToken 的 AuthCode 分支。
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", "S256")
+	}
 	return host + "/authorization?" + q.Encode(), nil
 }
 
@@ -160,7 +169,12 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "random failed")
 		return
 	}
-	link, err := loginURL(machine, device, realm)
+	verifier, challenge, err := newPKCE()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "pkce failed")
+		return
+	}
+	link, err := loginURL(machine, device, realm, challenge)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "login url failed")
 		return
@@ -177,7 +191,8 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	p.logins[id] = loginSession{
 		Machine: machine, Device: device,
-		DevicePrivateKey: privateKey, DeviceCredSource: credSource, At: now,
+		DevicePrivateKey: privateKey, DeviceCredSource: credSource,
+		Verifier: verifier, At: now,
 	}
 	p.loginMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "url": link})
@@ -244,7 +259,13 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	if domain, apiHost := intlHost(cb.Host); domain != "" {
 		a.Domain, a.ApiHost = domain, apiHost
 	}
-	if cb.Refresh != "" {
+	if cb.Code != "" && sess.Verifier != "" {
+		// 新版回调只带授权码：用 PKCE verifier 换票（与 refreshToken 换票不同，这条不发 DeviceProof）。
+		if err := p.cfg.Upstream.ExchangeAuthCode(a, cb.Code, sess.Verifier); err != nil {
+			log.Printf("panel: auth-code exchange failed id=%s: %v", id, err)
+			return "", "", http.StatusBadGateway, errors.New("授权码换票失败：" + err.Error())
+		}
+	} else if cb.Refresh != "" {
 		if err := p.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("panel: login exchange failed id=%s: %v", id, err)
 			// 换票被拒的真因（10101/20101/20403/20405）已在 upstream 侧翻成人话，透出去让面板说清楚。
@@ -380,6 +401,15 @@ func parseCallback(raw string) (callbackCreds, error) {
 	}
 	q := u.Query()
 	var cb callbackCreds
+	// 新版回调只带授权码（authCodeInfo JSON 或裸 code 参数），PKCE 换票要用它。
+	cb.Code = q.Get("code")
+	if aci := parseJSONParam(q.Get("authCodeInfo")); aci != nil {
+		if c := asString(aci["Code"]); c != "" {
+			cb.Code = c
+		} else if c := asString(aci["code"]); c != "" {
+			cb.Code = c
+		}
+	}
 	cb.Refresh = q.Get("refreshToken")
 	// 当前 SOLO 网页流程会把同一个 refreshToken 直接放在裸 `data` 参数里（不是 JSON 包一层）：
 	// refreshToken 参数优先（老回调），没有就取 data。照 240xu/trae2api-more 的
@@ -403,7 +433,8 @@ func parseCallback(raw string) (callbackCreds, error) {
 			cb.Expires /= 1000
 		}
 	}
-	if cb.Refresh == "" && cb.Access == "" {
+	// 新版回调只带授权码（code/authCodeInfo）：PKCE 换票路径不需要 refreshToken。
+	if cb.Refresh == "" && cb.Access == "" && cb.Code == "" {
 		return callbackCreds{}, fmt.Errorf("missing refresh")
 	}
 	return cb, nil
