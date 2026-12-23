@@ -7,6 +7,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -19,10 +20,41 @@ import (
 	"strings"
 	"time"
 
+	"traework2api/internal/aha"
 	"traework2api/internal/auth"
 	"traework2api/internal/deviceproof"
 	"traework2api/internal/upstream"
 )
+
+// ahaRegister 向 AHA 注册一台新设备，返回上游承认的 device_id（10~16 位十进制）。
+//
+// 注意：上游对 TLS 指纹敏感，Go 默认栈可能被直接断链（实测 EOF）；失败如实回
+// 502，不自动重试——设备注册会计风控次数。
+func (p *Panel) ahaRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MachineID   string `json:"machine_id"`
+		DeviceName  string `json:"device_name"`
+		DeviceModel string `json:"device_model"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body failed")
+		return
+	}
+	_ = json.Unmarshal(raw, &req)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	id, err := aha.Register(ctx, nil, aha.DeviceProfile{
+		MachineID:   req.MachineID,
+		DeviceName:  req.DeviceName,
+		DeviceModel: req.DeviceModel,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": id})
+}
 
 // maskSecret 只回前缀 + 长度，绝不回完整 token（与 overview 同口径）。
 func maskSecret(s string) string {

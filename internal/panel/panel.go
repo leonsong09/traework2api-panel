@@ -140,6 +140,7 @@ func New(cfg Config) *Panel {
 	// 起因：面板只有 device_seed 一个旋钮，看起来像「换指纹」，但 SOLO 主链路
 	// 的 X-Device-Id 来自登录时固化的 DeviceID，换 seed 对它完全无效。
 	p.mux.HandleFunc("GET /panel/api/fingerprint", p.withAuth(p.fingerprintReport))
+	p.mux.HandleFunc("POST /panel/api/aha/register", p.withAuth(p.ahaRegister))
 	return p
 }
 
