@@ -463,22 +463,38 @@ func (w *readToolWriter) Write(p []byte) (int, error) {
 	w.partial = append(w.partial, p...)
 	if len(w.partial) > maxWriterBuffer {
 		w.passthrough = true
-		_, err := w.inner.Write(w.partial)
+		w.ensureHeader()
+		prev := len(w.partial) - len(p)
+		n, err := w.inner.Write(w.partial)
 		w.partial = nil
-		return len(p), err
+		if n > prev {
+			n -= prev
+		} else {
+			n = 0
+		}
+		if n > len(p) {
+			n = len(p)
+		}
+		return n, err
 	}
 	w.drainFrames()
 	return len(p), nil
 }
 
-func (w *readToolWriter) writeRaw(s string) {
-	if !w.headerSent {
-		st := w.status
-		if st == 0 {
-			st = http.StatusOK
-		}
-		w.flushHeader(st)
+// ensureHeader 在首次真正写字节前下发已记录的状态码（缺省 200）。
+func (w *readToolWriter) ensureHeader() {
+	if w.headerSent {
+		return
 	}
+	st := w.status
+	if st == 0 {
+		st = http.StatusOK
+	}
+	w.flushHeader(st)
+}
+
+func (w *readToolWriter) writeRaw(s string) {
+	w.ensureHeader()
 	_, _ = w.inner.Write([]byte(s))
 }
 
