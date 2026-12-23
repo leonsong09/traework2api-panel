@@ -259,13 +259,7 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 	if domain, apiHost := intlHost(cb.Host); domain != "" {
 		a.Domain, a.ApiHost = domain, apiHost
 	}
-	if cb.Code != "" && sess.Verifier != "" {
-		// 新版回调只带授权码：用 PKCE verifier 换票（与 refreshToken 换票不同，这条不发 DeviceProof）。
-		if err := p.cfg.Upstream.ExchangeAuthCode(a, cb.Code, sess.Verifier); err != nil {
-			log.Printf("panel: auth-code exchange failed id=%s: %v", id, err)
-			return "", "", http.StatusBadGateway, errors.New("授权码换票失败：" + err.Error())
-		}
-	} else if cb.Refresh != "" {
+	if cb.Refresh != "" {
 		if err := p.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("panel: login exchange failed id=%s: %v", id, err)
 			// 换票被拒的真因（10101/20101/20403/20405）已在 upstream 侧翻成人话，透出去让面板说清楚。
@@ -275,6 +269,16 @@ func (p *Panel) completeLogin(id string, cb callbackCreds) (uid, nick string, co
 				msg += "——" + ue.Msg
 			}
 			return "", "", http.StatusBadGateway, errors.New(msg)
+		}
+	} else if cb.Code != "" {
+		// 新版回调只带授权码：用 PKCE verifier 换票（不发 DeviceProof）。
+		// 复审 P0：缺 verifier 必须显式报错，不能静默滑过两个分支。
+		if sess.Verifier == "" {
+			return "", "", http.StatusBadRequest, errors.New("登录会话缺少 PKCE verifier，请重新发起登录再粘贴回调")
+		}
+		if err := p.cfg.Upstream.ExchangeAuthCode(a, cb.Code, sess.Verifier); err != nil {
+			log.Printf("panel: auth-code exchange failed id=%s: %v", id, err)
+			return "", "", http.StatusBadGateway, errors.New("授权码换票失败：" + err.Error())
 		}
 	} else if a.AccessToken == "" {
 		return "", "", http.StatusBadRequest, errors.New("回调里没有 refreshToken")
