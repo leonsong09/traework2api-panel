@@ -125,6 +125,10 @@ type Config struct {
 	T2Models []string `json:"t2_models,omitempty"`
 	// T2ExcludeModels T2 手动黑名单（M4），优先级高于 t2_models（含 "*" 时也除外）。
 	T2ExcludeModels []string `json:"t2_exclude_models,omitempty"`
+	// V5Models V5 通道白名单（v5_models，支持 "*"）。空 = V5 完全关闭（缺省）。
+	// 一期只接纯文本无工具的请求：V5 的工具协议需要 history_id 跨轮持久化 +
+	// invoke，尚未实现，带 tools 的请求仍走 T2/T1。
+	V5Models []string `json:"v5_models,omitempty"`
 	// T2NormalizeDeviceHeaders T2 设备头归一化（M4）：X-Device-Id→15 位数字、X-Machine-Id→64 位 hex。
 	// 缺省 true，显式 false 才关；热生效。
 	T2NormalizeDeviceHeaders *bool `json:"t2_normalize_device_headers,omitempty"`
@@ -866,10 +870,10 @@ func (c *Config) normalize() error {
 		} else {
 			c.TransportPriority = "t2_first"
 		}
-	case "t2_first", "t1_first", "t1_only", "t2_only":
+	case "t2_first", "t1_first", "t1_only", "t2_only", "v5_first", "v5_only":
 		c.TransportPriority = strings.ToLower(strings.TrimSpace(c.TransportPriority))
 	default:
-		return fmt.Errorf("transport_priority: 未知取值 %q（只认 t2_first/t1_first/t1_only/t2_only）", c.TransportPriority)
+		return fmt.Errorf("transport_priority: 未知取值 %q（只认 t2_first/t1_first/t1_only/t2_only/v5_first/v5_only）", c.TransportPriority)
 	}
 	// t2_models：空 → 回退旧键 t2_fallback_models；仍空 → ["*"]（全模型）。
 	if len(c.T2Models) == 0 && len(c.T2FallbackModels) > 0 {

@@ -46,6 +46,8 @@ func circuitErrIs4011(err error) bool {
 const (
 	TransportT1 = "t1"
 	TransportT2 = "t2"
+	// TransportV5 = /api/agent/v5/generate（第三腿，2026-12-23；纯文本一期）。
+	TransportV5 = "v5"
 )
 
 // M4 传输优先级枚举（transport_priority 配置键的取值）。
@@ -54,6 +56,10 @@ const (
 	TransportPriorityT1First = "t1_first"
 	TransportPriorityT1Only  = "t1_only"
 	TransportPriorityT2Only  = "t2_only"
+	// v5_first = V5 主、T2 次、T1 末（仅 v5_models 命中的纯文本请求）；
+	// v5_only = 只走 V5（未命中白名单时退回 t1_only 旧行为）。
+	TransportPriorityV5First = "v5_first"
+	TransportPriorityV5Only  = "v5_only"
 )
 
 // effectiveTransportPriority M4：把 transport_priority 归一成枚举。
@@ -69,6 +75,10 @@ func effectiveTransportPriority(priority string, t2FallbackEnabled bool) string 
 		return TransportPriorityT1Only
 	case TransportPriorityT2Only:
 		return TransportPriorityT2Only
+	case TransportPriorityV5First:
+		return TransportPriorityV5First
+	case TransportPriorityV5Only:
+		return TransportPriorityV5Only
 	}
 	if t2FallbackEnabled {
 		return TransportPriorityT1First
@@ -353,6 +363,91 @@ func (b *PoolCircuitBreaker) RoutePriority(priority, model string, t2Capable, ca
 	default: // t1_first（及未知值兜底）
 		return b.routeSym(TransportT1, model, t2Capable, canProbe)
 	}
+}
+
+// RoutePriorityV5 入口路由的 V5 扩展：v5_first / v5_only 时优先 V5 桶，其余优先级
+// 逐位沿用 RoutePriority。
+//
+// circuitBucketKey 按 transport 前缀分桶：T1 桶键 = model，T2 = "t2|"+model，
+// V5 = "v5|"+model，**三桶独立**，与 routeSym 的对称双桶语义一致。
+// 候选桶 OPEN 到期（HALF_OPEN）时，只有 canProbe（请求体 <= ProbeMaxBytes 且有兜底）
+// 才让该桶做单飞探测；否则保持 OPEN 不占位、改走下一级兜底，避免大请求撞短首包超时。
+func (b *PoolCircuitBreaker) RoutePriorityV5(priority, model string, t2Capable, v5Capable, canProbe bool) CircuitDecision {
+	switch priority {
+	case TransportPriorityV5First:
+		if !v5Capable {
+			return b.RoutePriority(TransportPriorityT2First, model, t2Capable, canProbe)
+		}
+		// 三级候选链：V5 → T2（白名单允许）→ T1。前两级 OPEN 到期时按 canProbe
+		// 决定是否放行；长请求不占 V5/T2 探针位，直接退到下一级（T1 为最后兜底，
+		// 若 OPEN 到期则必须探测，否则永远无法恢复）。
+		dv5 := b.probeOrSkip(TransportV5, model, canProbe)
+		if dv5.Allow {
+			return dv5
+		}
+		if t2Capable {
+			dt2 := b.probeOrSkip(TransportT2, model, canProbe)
+			if dt2.Allow {
+				return dt2
+			}
+			return minRetryAfter(dv5, minRetryAfter(dt2, b.BeginT(TransportT1, model)))
+		}
+		return minRetryAfter(dv5, b.BeginT(TransportT1, model))
+	case TransportPriorityV5Only:
+		if !v5Capable {
+			return b.RoutePriority(TransportPriorityT1Only, model, t2Capable, canProbe)
+		}
+		// 无兜底：OPEN 到期必须放行探测，否则长请求永久 503 活锁（同 routeSym 的 allowProbe）。
+		return b.BeginT(TransportV5, model)
+	}
+	return b.RoutePriority(priority, model, t2Capable, canProbe)
+}
+
+// probeOrSkip 对可跳过多级候选桶按 canProbe 决定 OPEN 到期是否放行；
+// noFallback 时（无兜底）必须探测，避免长请求永久 503 活锁。
+func (b *PoolCircuitBreaker) probeOrSkip(transport, model string, canProbe bool) CircuitDecision {
+	if b == nil {
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: transport}
+	}
+	if canProbe {
+		return b.BeginT(transport, model)
+	}
+	now := b.cfg.Now()
+	mb := b.bucket(circuitBucketKey(transport, model))
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	switch mb.state {
+	case circuitClosed:
+		return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: transport}
+	case circuitOpen:
+		if now.Before(mb.openUntil) {
+			return CircuitDecision{Allow: false, RetryAfter: circuitRetrySec(mb.openUntil, now),
+				State: circuitOpen.String(), Transport: transport}
+		}
+		// OPEN 已到期但不合格探针：保持 OPEN 不占单飞槽，交回调用方走下一级。
+		return CircuitDecision{Allow: false, RetryAfter: b.cfg.HalfOpenRetryAfter,
+			State: circuitOpen.String(), Transport: transport}
+	case circuitHalfOpen:
+		// 不合格探针：HALF_OPEN 下一律拒绝，绝不占单飞槽；
+		// 由调用方走兜底传输（无兜底时 BeginT 会放行探测，避免活锁）。
+		return CircuitDecision{Allow: false, RetryAfter: b.cfg.HalfOpenRetryAfter,
+			State: circuitHalfOpen.String(), Transport: transport}
+	}
+	return CircuitDecision{Allow: true, State: circuitClosed.String(), Transport: transport}
+}
+
+// minRetryAfter 三桶全拒时返回 RetryAfter 最短的决策，避免客户端按最长桶等待。
+func minRetryAfter(a, c CircuitDecision) CircuitDecision {
+	if a.Allow {
+		return a
+	}
+	if c.Allow {
+		return c
+	}
+	if c.RetryAfter < a.RetryAfter {
+		return c
+	}
+	return a
 }
 
 // routeSym 对称双桶入口路由（M4）：以 primary 为主、另一桶为兜底（fallbackCapable）。

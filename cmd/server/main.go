@@ -380,6 +380,7 @@ func main() {
 		TransportPriority:        cfg.TransportPriority,
 		T2Models:                 cfg.T2Models,
 		T2ExcludeModels:          cfg.T2ExcludeModels,
+		V5Models:                 cfg.V5Models,
 		T2NormalizeDeviceHeaders: cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders,
 		QuotaTotal:               cfg.KeyQuotaTotalDaily,
 		Fingerprint: server.FingerprintConfig{
@@ -496,6 +497,7 @@ func main() {
 				TransportPriority:        next.TransportPriority,
 				T2Models:                 next.T2Models,
 				T2ExcludeModels:          next.T2ExcludeModels,
+				V5Models:                 next.V5Models,
 				T2NormalizeDeviceHeaders: next.T2NormalizeDeviceHeaders != nil && *next.T2NormalizeDeviceHeaders,
 			})
 			pn.ApplyAPIKey(next.APIKey) // 面板自己也认新密钥，否则保存完就把自己挡在门外

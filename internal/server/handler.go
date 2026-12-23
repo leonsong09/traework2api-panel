@@ -58,6 +58,58 @@ func t2CapableFor(rt Runtime, model string, hasImages bool) bool {
 	return t2AllowedFor(model, false, models, rt.T2ExcludeModels)
 }
 
+// v5BodyCapable 判断请求能否安全走 V5 纯文本一期。
+//
+// V5 一期把整段对话压成单轮 prompt、不声明任何工具：除 hasImages/tools 外，
+// 旧版 functions/function_call、历史 role:"tool"/tool_calls/tool_use/tool_result
+// 与顶层 system（Anthropic 方言）都不允许进 V5，否则工具上下文会被静默压扁。
+func v5BodyCapable(body []byte, model string, hasImages bool, v5Models []string) bool {
+	if hasImages || !t2AllowedFor(model, false, v5Models, nil) {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		return false
+	}
+	if ts, ok := obj["tools"].([]any); ok && len(ts) > 0 {
+		return false
+	}
+	if obj["tools"] != nil && obj["tools"] != false {
+		// 非数组非空 tools（畸形声明）同样不放行，避免静默丢弃。
+		if _, ok := obj["tools"].([]any); !ok {
+			return false
+		}
+	}
+	if obj["functions"] != nil || obj["function_call"] != nil || obj["tool_choice"] != nil {
+		return false
+	}
+	if obj["system"] != nil { // Anthropic 顶层 system 不走 OpenAI messages 压扁
+		return false
+	}
+	msgs, _ := obj["messages"].([]any)
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := asString(m["role"])
+		if role == "tool" || role == "function" || m["tool_calls"] != nil || m["function_call"] != nil {
+			return false
+		}
+		if c, ok := m["content"].([]any); ok {
+			for _, blk := range c {
+				if b, ok := blk.(map[string]any); ok {
+					tp := asString(b["type"])
+					if tp == "tool_use" || tp == "tool_result" || tp == "image" || tp == "image_url" {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
 // isHeaderTimeoutErr 首字节（响应头）超时错误：T1 文案 "header timeout after ..."、
 // T2 文案 "agent_v3 header timeout after ..."，都含 "header timeout"。
 // HALF_OPEN 探测失败（超时要升档重开并同请求切 T2）用这个判据把超时与其它传输错区分开。
@@ -158,7 +210,9 @@ type Config struct {
 	// 空 = 按旧字段推断（T2FallbackEnabled=true → t1_first，否则 t1_only）。
 	TransportPriority string
 	// T2Models / T2ExcludeModels M4 T2 模型白名单（支持 "*"）/ 黑名单（最高优先）。
-	T2Models        []string
+	T2Models []string
+	// V5Models V5 通道白名单（v5_models，支持 "*"）。空 = V5 关闭。
+	V5Models        []string
 	T2ExcludeModels []string
 	// T2NormalizeDeviceHeaders M4：T2 设备头归一化（15 位 device / 64 hex machine）。
 	T2NormalizeDeviceHeaders bool
@@ -303,9 +357,11 @@ type Runtime struct {
 	T2FallbackEnabled bool
 	T2FallbackModels  []string
 	// M4 传输优先级与 T2 白名单/黑名单/设备头归一化（热生效）。
-	TransportPriority        string
-	T2Models                 []string
-	T2ExcludeModels          []string
+	TransportPriority string
+	T2Models          []string
+	T2ExcludeModels   []string
+	// V5Models V5 通道白名单（v5_models，支持 "*"；空 = V5 完全关闭）。
+	V5Models                 []string
 	T2NormalizeDeviceHeaders bool
 	// Keys 多密钥（2026-12-04）：非空时优先于 APIKey。每项含名字与配额，
 	// 名字用于配额记账（面板可读），Secrets 是给 httpauth 做常量时间比较的。
@@ -369,6 +425,7 @@ func (h *Handler) ApplyRuntime(rt Runtime) {
 	h.cfg.TransportPriority = rt.TransportPriority
 	h.cfg.T2Models = rt.T2Models
 	h.cfg.T2ExcludeModels = rt.T2ExcludeModels
+	h.cfg.V5Models = rt.V5Models
 	h.cfg.T2NormalizeDeviceHeaders = rt.T2NormalizeDeviceHeaders
 	// 热生效必须同时下发给 upstream Client（复审 P0：只在 applyUpstream 设不够，
 	// 面板热改也要立刻作用于后续 T2 请求）。
@@ -401,6 +458,7 @@ func (h *Handler) runtime() Runtime {
 		// M4：传输优先级与 T2 白名单/黑名单/设备头归一化（热生效，必须读回）。
 		TransportPriority:        h.cfg.TransportPriority,
 		T2Models:                 h.cfg.T2Models,
+		V5Models:                 h.cfg.V5Models,
 		T2ExcludeModels:          h.cfg.T2ExcludeModels,
 		T2NormalizeDeviceHeaders: h.cfg.T2NormalizeDeviceHeaders,
 		// Keys/Quota 必须在这里一起返回：只写给 cfg 不读出来，
@@ -1186,12 +1244,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		priority = TransportPriorityT1Only
 	}
 	t2Capable := forceT2 || t2CapableFor(t2rt, configName, hasImages)
+	// V5 一期只支持纯文本无工具：带 tools 的请求必须留在 T2/T1，绝不静默丢工具。
+	v5Capable := v5BodyCapable(body, configName, hasImages, t2rt.V5Models)
 	var cd CircuitDecision
 	if forceT2 {
 		cd = h.cfg.PoolCircuit.BeginT(TransportT2, configName)
 	} else {
 		probeOK := len(body) <= h.cfg.PoolCircuit.ProbeMaxBodyBytes()
-		cd = h.cfg.PoolCircuit.RoutePriority(priority, configName, t2Capable, probeOK)
+		cd = h.cfg.PoolCircuit.RoutePriorityV5(priority, configName, t2Capable, v5Capable, probeOK)
 	}
 	if !cd.Allow {
 		h.writeCircuitOpen(w, cd, configName)
@@ -1533,6 +1593,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						if attemptTransport == TransportT1 && hopT2Capable {
 							fallbackTransport = TransportT2
 						}
+					case TransportPriorityV5First:
+						// V5 撞 4011 → T2（若白名单允许），T2 再撞 → T1；两级都在链上。
+						switch attemptTransport {
+						case TransportV5:
+							if hopT2Capable {
+								fallbackTransport = TransportT2
+							} else {
+								fallbackTransport = TransportT1
+							}
+						case TransportT2:
+							fallbackTransport = TransportT1
+						}
 					}
 				}
 				if fallbackTransport == "" {
@@ -1870,7 +1942,31 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		tr.Transport = transport
 	}
 	isT2 := transport == TransportT2
-	if isT2 {
+	isV5 := transport == TransportV5
+	if isV5 {
+		payload := map[string]any{}
+		if jerr := json.Unmarshal(body, &payload); jerr != nil {
+			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway,
+				Msg: "agent-v5: outbound body is not a JSON object"}
+		}
+		eff := upstream.AgentV3Effort(effShown, payload)
+		av5, berr := upstream.BuildAgentV5Request(acct, payload, upstream.AgentV5Options{
+			ModelKey: peek.Model,
+			Effort:   eff,
+		})
+		if berr != nil {
+			var ae *upstream.AgentV3Error
+			if errors.As(berr, &ae) {
+				return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadRequest, Msg: ae.Msg}
+			}
+			return false, &upstream.Error{Kind: upstream.ErrNone, Status: http.StatusBadGateway, Msg: berr.Error()}
+		}
+		if probe {
+			rc, status, respBody, terr = h.cfg.Upstream.AgentV5StreamWithHeaderTimeout(acct, av5.Body, peek.Model, h.probeHeaderTimeout(peek.Model))
+		} else {
+			rc, status, respBody, terr = h.cfg.Upstream.AgentV5Stream(acct, av5.Body, peek.Model)
+		}
+	} else if isT2 {
 		// M1 临时测试开关 force_transport=t2：改走内置 agent-v3（create_agent_task）。
 		// body 是 buildOutboundBody 后的出站 OpenAI 方言报文体：messages/tools 原样可用；
 		// 模型键取 peek.Model（裸 config_name，与 sidecar 的 MODEL_KEY 同口径）；
@@ -1975,12 +2071,12 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 成功后才合成 SSE 下发。断流/流内错误都发生在下发之前 → 可以无损换号。
 		// 代价是 TTFT 变成完整回答耗时，默认关闭。
 		// 纯聚合：直接攒完再下发。
-		if isT2 && (h.cfg.StreamMode == "aggregate" || h.cfg.StreamMode == "hybrid") {
+		if (isT2 || isV5) && (h.cfg.StreamMode == "aggregate" || h.cfg.StreamMode == "hybrid") {
 			t2StreamModeWarn.Do(func() {
-				log.Printf("[agent-v3] T2 暂未接入 stream_recovery.mode=%s，先按直通流式处理（M1 已知限制）", h.cfg.StreamMode)
+				log.Printf("[agent] T2/V5 暂未接入 stream_recovery.mode=%s，先按直通流式处理（M1 已知限制）", h.cfg.StreamMode)
 			})
 		}
-		if !isT2 && h.cfg.StreamMode == "aggregate" {
+		if !isT2 && !isV5 && h.cfg.StreamMode == "aggregate" {
 			// 聚合期间整条回答还没生成完，客户端会静默十几秒。补注释帧保活，
 			// 否则 Codex/ZCode 这类客户端会以为连接僵死而主动断开
 			// （headKeepaliveInterval 当初就是为同一个原因加的）。
@@ -1993,7 +2089,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		//   「已缓冲 + 剩余」，下游 ContinueReader 照常工作）；
 		//   迟迟不来 → 此时客户端一个字节都还没收到，转聚合以保留换号能力。
 		// 关键：不重发请求，预读到的字节原样交给下游继续消费。
-		if !isT2 && h.cfg.StreamMode == "hybrid" {
+		if !isT2 && !isV5 && h.cfg.StreamMode == "hybrid" {
 			pf := upstream.PrefetchFirstToken(rc, h.cfg.StreamFirstTokenTimeout, h.cfg.StreamMaxAggregateBytes)
 			if pf.Err != nil || pf.TimedOut {
 				// 超时或预读失败：转聚合（失败时聚合侧会立刻报错 → 换号）。
@@ -2004,7 +2100,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 			}
 			rc = pf.Reader // 看到首字：走真流式
 		}
-		if !isT2 {
+		if !isT2 && !isV5 {
 			h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 		}
 		// 流内业务错误（1005 plan/5xx 等）→ 冷却账号，错误信息注入 SSE。
@@ -2035,10 +2131,16 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		}
 		var usg map[string]any
 		var serr error
-		if isT2 {
-			// T2：agent-v3 SSE → 统一 EventDecoder → 同一套 OpenAI SSE / 记账引擎。
-			// 不包 ContinueReader：agent-v3 是 128k 输出，没有 SOLO 32000 硬截断。
-			dec := upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
+		if isT2 || isV5 {
+			// agent 腿（T2=V3 create_agent_task / V5=generate）→ 统一 EventDecoder →
+			// 同一套 OpenAI SSE / 记账引擎。不包 ContinueReader：两条腿都是大输出，
+			// 没有 SOLO 32000 硬截断。
+			var dec upstream.EventDecoder
+			if isV5 {
+				dec = upstream.NewAgentV5Decoder(rc)
+			} else {
+				dec = upstream.NewAgentV3Decoder(rc, t2req.AllowedNames)
+			}
 			usg, serr = upstream.StreamDecoderWithErrorModelT2(w, dec, onErr, stat, shown)
 			_ = dec.Close() // 关闭 rc
 		} else {
@@ -2098,7 +2200,7 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		// 当判据又会把「正文完整但没给 usage」的回复记成失败并解绑会话粘性。
 		ok := serr == nil && !streamErr
 		scope := h.noteUsageT(acct.UID, peek.Model, transport, attemptStart, ok, usg, tr)
-		if ok && isT2 {
+		if ok && (isT2 || isV5) {
 			// T2 首事件可能是裸 JSON 错误（4011/1005）或空流，成功必须等整条流确认没有流内错误。
 			h.cfg.Pool.NoteSuccessModelT(acct.UID, transport, peek.Model)
 		}
@@ -2133,9 +2235,14 @@ func (h *Handler) attempt(ctx context.Context, w http.ResponseWriter, acct *auth
 		resp map[string]any
 		stat *upstream.StreamStat
 	)
-	if isT2 {
-		// T2 非流式：agent-v3 事件解码器聚合（同一个字节上限 StreamMaxAggregateBytes）。
-		dec := upstream.NewAgentV3Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes), t2req.AllowedNames)
+	if isT2 || isV5 {
+		// agent 腿非流式：事件解码器聚合（同一个字节上限 StreamMaxAggregateBytes）。
+		var dec upstream.EventDecoder
+		if isV5 {
+			dec = upstream.NewAgentV5Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes))
+		} else {
+			dec = upstream.NewAgentV3Decoder(upstream.CappedReadCloser(rc, h.cfg.StreamMaxAggregateBytes), t2req.AllowedNames)
+		}
 		resp, stat, err = upstream.AggregateDecoderStat(dec)
 		if isT2 && t2req != nil && t2req.SessionID != "" && stat != nil && stat.SessionID == "" {
 			stat.SessionID = t2req.SessionID
