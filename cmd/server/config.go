@@ -69,6 +69,25 @@ type Config struct {
 		// CreditsWaitBodyMS 非流式响应前等待账单落账的上限（毫秒，缺省 2500）。
 		CreditsWaitBodyMS int `json:"credits_wait_body_ms"`
 	} `json:"billing"`
+	// ToolResult 长工具结果折叠 + read_tool_result 内部回读（借鉴 Trae-mouth）。
+	//
+	// 零值 = 关闭（完全零侵入）。打开后：单条 role:"tool" 文本超过阈值即存进网关
+	// 内存并按首尾折叠后发给上游；模型需要中间原文时调用 read_tool_result 分段回读，
+	// 网关在同一客户端请求内静默执行并把结果回灌给上游，不暴露给客户端。
+	ToolResult struct {
+		Enabled               bool  `json:"enabled"`
+		CompactThresholdBytes int   `json:"compact_threshold_bytes"`
+		HeadBytes             int   `json:"head_bytes"`
+		TailBytes             int   `json:"tail_bytes"`
+		MaxReadRounds         int   `json:"max_read_rounds"`
+		ChunkDefaultChars     int   `json:"chunk_default_chars"`
+		ChunkMaxChars         int   `json:"chunk_max_chars"`
+		ChunkMaxBytes         int   `json:"chunk_max_bytes"`
+		StoreMaxEntries       int   `json:"store_max_entries"`
+		StoreMaxTotalBytes    int64 `json:"store_max_total_bytes"`
+		StoreMaxSingleBytes   int64 `json:"store_max_single_bytes"`
+		StoreTTLSeconds       int   `json:"store_ttl_seconds"`
+	} `json:"tool_result"`
 	// KeyQuotaTotalDaily 百分比配额的**分母**：所有 key 合计的日请求总量。
 	//
 	// 例：keys 里两把分别写 "30%" 与 "50%"，本项 10000，

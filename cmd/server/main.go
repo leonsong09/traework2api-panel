@@ -364,6 +364,20 @@ func main() {
 		T2ExcludeModels:          cfg.T2ExcludeModels,
 		T2NormalizeDeviceHeaders: cfg.T2NormalizeDeviceHeaders != nil && *cfg.T2NormalizeDeviceHeaders,
 		QuotaTotal:               cfg.KeyQuotaTotalDaily,
+		ToolResult: server.ToolResultConfig{
+			Enabled:               cfg.ToolResult.Enabled,
+			CompactThresholdBytes: cfg.ToolResult.CompactThresholdBytes,
+			HeadBytes:             cfg.ToolResult.HeadBytes,
+			TailBytes:             cfg.ToolResult.TailBytes,
+			MaxReadRounds:         cfg.ToolResult.MaxReadRounds,
+			ChunkDefaultChars:     cfg.ToolResult.ChunkDefaultChars,
+			ChunkMaxChars:         cfg.ToolResult.ChunkMaxChars,
+			ChunkMaxBytes:         cfg.ToolResult.ChunkMaxBytes,
+			StoreMaxEntries:       cfg.ToolResult.StoreMaxEntries,
+			StoreMaxTotalBytes:    cfg.ToolResult.StoreMaxTotalBytes,
+			StoreMaxSingleBytes:   cfg.ToolResult.StoreMaxSingleBytes,
+			StoreTTL:              time.Duration(cfg.ToolResult.StoreTTLSeconds) * time.Second,
+		},
 	})
 	// 出口回退（方案 E）：启动时编译一次图，非法配置直接退出（fail fast）。
 	// 缺省（enabled=false / edges 为空）完全关闭，行为与旧版逐位一致。

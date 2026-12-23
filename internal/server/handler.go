@@ -133,6 +133,9 @@ type Config struct {
 	// 的上限。0 时回落到 creditWaitStreamDefault / creditWaitBodyDefault。
 	CreditWaitStream time.Duration
 	CreditWaitBody   time.Duration
+	// ToolResult 长工具结果折叠 + read_tool_result 内部回读（借鉴 Trae-mouth）。
+	// Enabled=false 时整条链路零侵入：不折叠、不注入、不包 writer。
+	ToolResult toolResultConfig
 	// StreamMode 流式失败恢复模式：off（默认，现行为）/ aggregate / hybrid。
 	// 见 cmd/server/config.go 的 StreamRecovery 注释。
 	StreamMode string
@@ -208,6 +211,9 @@ type Handler struct {
 	// salts T2 conversation_id 的 (AccountUID, ClientKey) 级盐存储（M4 缺口①）：
 	// scope 含 AccountUID+Salt → 换号换 ID、同号 4011 可换盐重试。
 	salts *upstream.ConvSaltStore
+
+	// toolResults 超长工具结果的内存缓存（read_tool_result 回读用）。
+	toolResults *toolResultStore
 }
 
 // NewHandler 构建 handler。
@@ -228,6 +234,13 @@ func NewHandler(cfg Config) *Handler {
 		cfg.Upstream.SetT2NormalizeDeviceHeaders(cfg.T2NormalizeDeviceHeaders)
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux(), paidFree: map[string]bool{}, planDenied: map[string]time.Time{}, salts: upstream.NewConvSaltStore()}
+	if cfg.ToolResult.Enabled {
+		h.toolResults = newToolResultStore(cfg.ToolResult.storeConfig())
+		log.Printf("[tool_result] 已启用：折叠阈值=%dB head=%dB tail=%dB 回读轮上限=%d 缓存=%d条/%dMiB",
+			cfg.ToolResult.normalize().CompactThresholdBytes, cfg.ToolResult.normalize().HeadBytes,
+			cfg.ToolResult.normalize().TailBytes, cfg.ToolResult.normalize().MaxReadRounds,
+			cfg.ToolResult.normalize().StoreMaxEntries, cfg.ToolResult.normalize().StoreMaxTotalBytes>>20)
+	}
 	if cfg.Billing != nil {
 		// 回查名额：够用又不至于把上游打满。0/负值退回缺省。
 		n := cfg.BillingMaxConcurrency
@@ -1224,6 +1237,48 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 长工具结果折叠 + 内部回读（借鉴 Trae-mouth）：只在本请求真的折叠过时才启用，
+	// 未折叠的请求完全不经 readToolWriter，行为与旧版逐字节一致。
+	var rtw *readToolWriter
+	var toolAliases map[string]string
+	if h.cfg.ToolResult.Enabled && h.toolResults != nil {
+		if nb, injected, folded, _, aliases := prepareToolResults(body, h.toolResults, h.cfg.ToolResult); injected {
+			body, origBody = nb, nb
+			toolAliases = aliases
+			rtw = newReadToolWriter(w, h.cfg.ToolResult, peek.Stream)
+			// 兜底：任何提前 return 的错误路径（全账号失败等）都要把暂存的响应体吐出去。
+			defer func() { rtw.finishRound(true) }()
+			w = rtw
+			log.Printf("[tool_result] 折叠 %d 条超长工具结果，注入 %s（stream=%v）", folded, readToolResultName, peek.Stream)
+		}
+	}
+	// tryReadRound 若本轮是纯 read_tool_result 轮，就地执行并把结果回灌成下一轮请求体。
+	tryReadRound := func(hopBody []byte) ([]byte, bool) {
+		if rtw == nil {
+			return nil, false
+		}
+		var calls []map[string]any
+		var ok bool
+		if peek.Stream {
+			calls, ok = rtw.takeInternalRound()
+		} else {
+			calls, ok = rtw.takeInternalRoundJSON()
+		}
+		if !ok {
+			return nil, false
+		}
+		last := rtw.rounds >= h.cfg.ToolResult.normalize().MaxReadRounds
+		results := executeReadToolCalls(h.toolResults, h.cfg.ToolResult, calls, last, toolAliases)
+		logReadRound(rtw.rounds, calls, results)
+		nb, aerr := applyToolResultRound(hopBody, rtw.currentText(), calls, results, last)
+		if aerr != nil {
+			log.Printf("WARN: [read_tool_result] 回灌失败: %v", aerr)
+			return nil, false
+		}
+		rtw.finishRound(false)
+		return nb, true
+	}
+
 	tried := map[string]bool{}
 	var lastErr error
 	// lastTransport 记录最后一次失败所在的传输：尾部要据此区分 T2 请求级拒绝（502）
@@ -1503,6 +1558,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				done, err = h.attempt(r.Context(), w, acct, hopBody, hopPeek, hopSess, traceFrom(r), shownModel, effShown, bl, attemptTransport, d2.Probe)
 				if done {
+					// 闭包内不能 continue：回读轮由外层 done 分支统一处理。
 					return
 				}
 				if attemptTransport == TransportT2 && err != nil {
@@ -1527,6 +1583,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				hopTransport = attemptTransport
 			}
 			if done {
+				if nb, ok := tryReadRound(hopBody); ok {
+					// 内部回读轮：不消耗换号预算，直接同跳续下一轮。
+					hopBody, body, origBody = nb, nb, nb
+					// 回读轮正文/工具列表已变：peek 必须同步，否则消息数/工具数等判据停在上一轮。
+					var p2 chatRequest
+					if json.Unmarshal(nb, &p2) == nil {
+						hopPeek = p2
+					}
+					attempts--
+					continue
+				}
+				if rtw != nil {
+					rtw.finishRound(true)
+				}
 				// 已经写给客户端（含流式已下发数据帧后的就地收尾）：
 				// 无论成败都不能再换区——客户端已经看到一部分回答了。
 				return
@@ -1561,6 +1631,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						tid, shownModel, ue.Status, ue.Msg, bodyShape(hopBody))
 					writeOpenAIError(w, ue.Status, "upstream_rejected", ue.Msg)
 					return
+				}
+				if rtw != nil {
+					// 失败轮写进 partial/jsonBuf 的半截数据不能留给换号重试。
+					rtw.resetRound()
 				}
 				hopErr = err
 				lastErr = err
