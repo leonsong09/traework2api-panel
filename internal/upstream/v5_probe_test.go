@@ -53,7 +53,7 @@ func TestV5GenerateProbe(t *testing.T) {
 		"history_id_list": []any{},
 		"input": map[string]any{
 			"user_message": map[string]any{
-				"messages": []any{map[string]any{"type": "text", "text_content": "hi"}},
+				"messages": []any{map[string]any{"type": "text", "text_content": envOr("V5_PROMPT", "hi")}},
 			},
 		},
 		"turn": map[string]any{
@@ -115,7 +115,17 @@ func TestV5GenerateProbe(t *testing.T) {
 			t.Logf("header %s: %s", k, v)
 		}
 	}
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var head []byte
+	if os.Getenv("V5_FULL") == "1" {
+		// 读完整个流（V5_FULL=1）：用于拿 turn_completion/tool_call_delta 形状与
+		// 端到端可用性证据。仍然只发一次请求。
+		head, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		out := envOr("V5_DUMP", "v5_stream_dump.txt")
+		_ = os.WriteFile(out, head, 0o644)
+		t.Logf("整条流 %d 字节，已写入 %s", len(head), out)
+	} else {
+		head, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+	}
 	t.Logf("首段 %d 字节:\n%s", len(head), string(head))
 	if resp.StatusCode == http.StatusOK && len(head) == 0 {
 		t.Log("空响应体：按判定矩阵记为「不可归因」，当日不再重测")
